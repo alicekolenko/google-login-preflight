@@ -58,26 +58,88 @@ function effectiveSources(directives, name) {
     ?? directives.get('default-src');
 }
 
-function inspectCsp(checks, value, page) {
-  if (!value) {
-    add(checks, 'info', 'csp-absent', 'No enforcing CSP header was found; GIS is not blocked by a response-header CSP.', 'A CSP in HTML meta tags or applied by a proxy may still affect the page.');
-    return;
+function metaCspPolicies(checks, html) {
+  const policies = [];
+  let inHead = false;
+  let templates = 0;
+  let earlierSdk = false;
+
+  // shortcut: Scan ordinary heads and common inert markup. Browser error recovery needs an HTML parser.
+  const token = /[\t\n\f\r ]+|<!--(?:>|->|[\s\S]*?--!?>)|<!doctype[\t\n\f\r ][^>]*>|<(\/?)([a-z][a-z0-9:-]*)(?=[\t\n\f\r />])((?:"[^"]*"|'[^']*'|[^"'<>])*)>|([^<]+)/giy;
+  const entities = { apos: "'", quot: '"', amp: '&', lt: '<', gt: '>' };
+  for (let match; (match = token.exec(html));) {
+    const [, closing, tag, attributes, text] = match;
+    if (text && !templates) break;
+    if (!tag) continue;
+    const name = tag.toLowerCase();
+    if (!inHead && name === 'html' && !closing) continue;
+    if (!inHead && name === 'head' && !closing) {
+      inHead = true;
+      continue;
+    }
+    inHead = true;
+    if (name === 'template') {
+      templates = Math.max(0, templates + (closing ? -1 : 1));
+      continue;
+    }
+    if (!templates && (closing || !/^(?:base|link|meta|title|style|noscript|noframes|script)$/.test(name))) break;
+    if (templates && /^(?:svg|math|plaintext)$/.test(name)) break;
+    if (!closing && /^(?:script|style|title|noscript|textarea|iframe|xmp|noembed|noframes)$/.test(name)) {
+      const end = new RegExp(`</${name}[\\t\\n\\f\\r ]*>`, 'gi');
+      end.lastIndex = token.lastIndex;
+      const close = end.exec(html);
+      if (!close || (name === 'script' && html.slice(token.lastIndex, close.index).includes('<!--'))) break;
+      token.lastIndex = end.lastIndex;
+    }
+    if (templates || !/^(?:meta|script|link)$/.test(name)) continue;
+
+    const attrs = new Map();
+    for (const [, key, doubleQuoted, singleQuoted, unquoted] of attributes.matchAll(/([^\t\n\f\r /="'<>]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r >]+)))?/g)) {
+      const attribute = key.toLowerCase();
+      if (!attrs.has(attribute)) attrs.set(attribute, doubleQuoted ?? singleQuoted ?? unquoted ?? '');
+    }
+    if (name !== 'meta') {
+      const url = attrs.get(name === 'script' ? 'src' : 'href')?.trim().split(/[?#]/, 1)[0];
+      const preload = /(?:^|\s)(?:preload|prefetch|modulepreload)(?:\s|$)/i.test(attrs.get('rel') ?? '');
+      if (url === SDK_URL && (name === 'script' || preload)) earlierSdk = true;
+      continue;
+    }
+    if (attrs.get('http-equiv')?.toLowerCase() !== 'content-security-policy') continue;
+    const value = attrs.get('content')?.trim();
+    if (!value) continue;
+    let unsupportedReference = false;
+    const decoded = value.replace(/&([a-z][a-z0-9]*;?|#(?:x[0-9a-f]+|[0-9]+);?)/gi, (reference, entity) => {
+      const key = entity.slice(0, -1);
+      if (entity.endsWith(';') && Object.hasOwn(entities, key)) return entities[key];
+      unsupportedReference = true;
+      return reference;
+    });
+    if (unsupportedReference) {
+      add(checks, 'info', 'csp-meta-inconclusive', 'An HTML meta CSP uses character references this scan cannot evaluate.', 'Review the decoded policy and GIS requests in the browser.');
+      continue;
+    }
+    policies.push({ policy: parsePolicy(decoded), earlierSdk });
   }
-  // Multiple enforcing policies are cumulative. A comma-separated header can carry more than one.
-  const policies = value.split(',').map(parsePolicy);
+  return policies;
+}
+
+function inspectCsp(checks, policies, page, meta = false) {
   for (const [directive, resource] of Object.entries(RESOURCE_URLS)) {
-    for (const [index, policy] of policies.entries()) {
+    for (const [index, { policy, earlierSdk }] of policies.entries()) {
+      const label = meta ? `HTML meta CSP policy ${index + 1}` : `CSP policy ${index + 1}`;
       const sources = effectiveSources(policy, directive);
       if (!sources) continue;
       if (directive === 'script-src' && sources.some(source => source.toLowerCase() === "'strict-dynamic'")) {
-        add(checks, 'info', 'csp-script-dynamic', 'CSP script execution uses strict-dynamic; host allowlists alone cannot determine whether the GIS script is allowed.', 'Verify a trusted nonce/hash chain in the browser.');
+        add(checks, 'info', 'csp-script-dynamic', meta ? `${label} uses strict-dynamic. Verify how the browser loads the GIS script.` : 'CSP script execution uses strict-dynamic; host allowlists alone cannot determine whether the GIS script is allowed.', 'Verify a trusted nonce/hash chain in the browser.');
         continue;
       }
       if (sources.some(source => validSource(source, resource, page))) continue;
       if (directive === 'script-src' && sources.some(source => /^'(?:nonce-|sha(?:256|384|512)-)/i.test(source))) {
-        add(checks, 'info', 'csp-script-dynamic', 'CSP uses a script nonce or hash; host allowlists alone cannot determine whether the GIS script is allowed.', 'Verify the SDK request and its nonce or integrity metadata in the browser.');
+        add(checks, 'info', 'csp-script-dynamic', meta ? `${label} uses a script nonce or hash. The static scan cannot determine whether the GIS script is allowed.` : 'CSP uses a script nonce or hash; host allowlists alone cannot determine whether the GIS script is allowed.', 'Verify the SDK request and its nonce or integrity metadata in the browser.');
+      } else if (directive === 'script-src' && earlierSdk) {
+        add(checks, 'info', 'csp-meta-script-timing', `${label} follows a GIS SDK script or resource hint. It can affect subsequent SDK requests.`, 'Check when the browser requests the SDK.');
       } else {
-        add(checks, 'warn', `csp-${directive}`, `CSP policy ${index + 1} might block the GIS ${directive} resource.`, `Review ${directive} and allow ${resource} where appropriate. ${DOCS}#content_security_policy`);
+        add(checks, 'warn', `csp-${directive}`, `${label} might block the GIS ${directive} resource.${meta ? " This applies to requests after the browser processes the element." : ""}`, `Review ${directive} and allow ${resource} where appropriate. ${DOCS}#content_security_policy`);
       }
     }
   }
@@ -119,7 +181,18 @@ export function inspectGoogleIdentityPage({ url, headers = {}, html = '' }) {
   if (/\bgapi\s*\.\s*auth2\b|apis\.google\.com\/js\/platform\.js/i.test(html)) {
     add(checks, 'warn', 'legacy-google-signin', 'Possible use of the deprecated Google Sign-In platform library.', 'Migrate legacy gapi.auth2 / platform.js integration to GIS.');
   }
-  inspectCsp(checks, String(getHeader(headers, 'content-security-policy')), target);
+  const cspHeader = String(getHeader(headers, 'content-security-policy'));
+  if (cspHeader) {
+    // Comma-separated response policies apply independently.
+    inspectCsp(checks, cspHeader.split(',').map(value => ({ policy: parsePolicy(value) })), target);
+  } else {
+    add(checks, 'info', 'csp-absent', 'No enforcing CSP response header was found.');
+  }
+  const metaPolicies = metaCspPolicies(checks, html);
+  if (metaPolicies.length) {
+    add(checks, 'info', 'csp-meta-present', 'Enforcing CSP meta markup was found in the initial HTML head.');
+    inspectCsp(checks, metaPolicies, target, true);
+  }
   const reportOnly = getHeader(headers, 'content-security-policy-report-only');
   if (reportOnly) add(checks, 'info', 'csp-report-only', 'A report-only CSP is present; violations under this policy do not block loading.');
   const coop = String(getHeader(headers, 'cross-origin-opener-policy')).split(';', 1)[0].trim();
