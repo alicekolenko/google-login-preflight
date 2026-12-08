@@ -31,7 +31,7 @@ A local test page with the GIS SDK tag and `Cross-Origin-Opener-Policy: same-ori
 | HTTPS or loopback URL | Whether the URL uses HTTPS or a recognized local development origin |
 | GIS SDK tag | Whether the initial HTML contains a direct SDK tag or apparent duplicates |
 | Deprecated Google Sign-In | Whether the HTML contains possible `gapi.auth2` or `platform.js` references |
-| Enforcing response CSP | Whether common policy rules appear to restrict Google’s recommended GIS sources. Endpoint-specific allowlists may work for some flows. |
+| Enforcing CSP | Whether response headers or CSP meta elements in the initial HTML head appear to restrict Google’s recommended GIS sources. Active policies apply together. |
 | COOP | Whether `same-origin` could interfere with non-FedCM popups that need cross-window communication |
 | Permissions-Policy | Whether the response explicitly disables `identity-credentials-get` |
 
@@ -40,7 +40,7 @@ The CLI inspects HTTP response headers and server-delivered HTML. It follows red
 ## What to verify manually
 
 - **In the browser**, check that the SDK loads, GIS initializes as intended, and the relevant popup or FedCM flow works with the browser’s settings and iframe permissions. Dynamic loading can explain an informational missing-tag finding. Inert markup such as comments or templates can count toward the tag check. A static scan cannot reliably detect repeated `google.accounts.id.initialize()` calls.
-- **For CSP**, confirm the actual browser requests when policies use nonces, hashes, `strict-dynamic`, encoded paths, or HTML meta tags.
+- **For CSP**, confirm the actual browser requests when policies use nonces, hashes, `strict-dynamic`, or endpoint-specific allowlists. Meta policies apply after the browser processes each element. An earlier SDK tag or resource hint can make the effect on SDK loading inconclusive, while later GIS requests may still be restricted. The scan covers ordinary initial HTML head markup and can miss policies in malformed markup, unsupported character references, or runtime-inserted elements.
 - **In Google Cloud Console**, verify the authorized JavaScript origins and any redirect URIs against your deployed configuration.
 - **On the server**, verify ID tokens before making security-critical decisions. Browser-side decoding alone does not verify a token.
 
@@ -66,6 +66,7 @@ console.log(report.checks);
 
 - [Google Identity Services overview](https://developers.google.com/identity/gsi/web/guides/overview)
 - [Google Identity Services setup, CSP and COOP](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid)
+- [W3C CSP Level 3 — meta delivery](https://www.w3.org/TR/CSP3/#meta-element)
 - [GIS JavaScript API](https://developers.google.com/identity/gsi/web/reference/js-reference)
 - [Migration to FedCM](https://developers.google.com/identity/gsi/web/guides/fedcm-migration)
 - [Chrome FedCM troubleshooting tools](https://developer.chrome.com/docs/identity/fedcm/setup)
@@ -80,6 +81,6 @@ npm pack --dry-run
 node --test test/cli.test.js
 ```
 
-The CLI smoke test starts a loopback HTTP server with a GIS-recommended CSP fixture and a restrictive CSP/COOP fixture. It checks normal, strict, JSON, and strict JSON modes.
+The CLI smoke test starts a loopback HTTP server with a GIS-recommended CSP fixture and restrictive response CSP/COOP and HTML meta CSP fixtures. It checks normal, strict, JSON, and strict JSON modes.
 
 MIT licensed.

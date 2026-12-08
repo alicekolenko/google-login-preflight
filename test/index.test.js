@@ -146,3 +146,58 @@ test('recognizes local development origins without trusting hostname lookalikes'
   }
   assert.ok(has(config({}, script, 'http://127.example.com/login'), 'insecure-context'));
 });
+
+const meta = `<meta content="default-src &apos;self&apos;" HTTP-EQUIV=Content-Security-Policy>`;
+
+test('meta CSP and response policies apply independently', () => {
+  const headers = {'content-security-policy': 'default-src https:'};
+  const report = config(headers, `<head><meta http-equiv=content-security-policy content="default-src https:">
+    ${meta}</head>${script}`);
+  assert.equal(report.summary.warnings, 4);
+  assert.ok(report.checks.some(check => check.code === 'csp-script-src' && /meta CSP policy 2/.test(check.message)));
+  assert.ok(has(report, 'csp-meta-present'));
+  assert.ok(!has(report, 'csp-absent'));
+  assert.ok(has(config({}, `<head><template><div>inert text</div></template>${meta}</head>`), 'csp-script-src'));
+  assert.ok(has(config({}, `<!doctype html>${meta}${script}`), 'csp-script-src'));
+  assert.match(config({}, `${meta}${script}`).checks.find(check => check.code === 'csp-absent').message, /response header/);
+});
+
+test('late meta CSP leaves earlier SDK fetches alone and can affect later GIS requests', () => {
+  for (const earlier of [script, '<link rel=preload as=script href=https://accounts.google.com/gsi/client>']) {
+    const report = config({}, `<head>${earlier}${meta}</head>`);
+    assert.ok(has(report, 'csp-meta-script-timing'));
+    assert.ok(!has(report, 'csp-script-src'));
+    assert.ok(has(report, 'csp-connect-src'));
+  }
+});
+
+test('ignores ineffective and inert meta declarations', () => {
+  for (const html of [
+    `<head><!-- ${meta} --></head>`,
+    `<head><template><template></template>${meta}</template></head>`,
+    `<head><noscript>${meta}</noscript></head>`,
+    `<head><script type="application/json">"${meta}"</script></head>`,
+    `<head><title>${meta}</title></head>`,
+    `<head><meta data-example='${meta}'></head>`,
+    `<head></head><body>${meta}`,
+    `<head><div>${meta}</div>`,
+    `<head>text${meta}</head>`,
+    '<head><meta http-equiv=content-security-policy-report-only content="script-src"></head>',
+  ]) {
+    const report = config({}, html);
+    assert.equal(report.summary.warnings, 0, html);
+    assert.ok(!has(report, 'csp-meta-present'), html);
+  }
+});
+
+test('meta CSP trust rules and unsupported character references stay inconclusive', () => {
+  for (const [content, code] of [
+    ["script-src 'strict-dynamic'", 'csp-script-dynamic'],
+    ["script-src 'sha256-fixture'", 'csp-script-dynamic'],
+    ['script-src &Tab;https:', 'csp-meta-inconclusive'],
+  ]) {
+    const report = config({}, `<head><meta http-equiv=content-security-policy content="${content}"></head>${script}`);
+    assert.ok(has(report, code));
+    assert.equal(report.summary.warnings, 0);
+  }
+});
