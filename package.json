@@ -1,6 +1,6 @@
 {
   "name": "@karmadev.studio/google-login-preflight",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Dependency-free CLI for diagnosing Google login configuration issues on the web",
   "type": "module",
   "bin": {"google-login-preflight": "bin/google-login-preflight.js"},
